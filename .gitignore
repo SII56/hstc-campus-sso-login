@@ -9,3 +9,6 @@ campus.conf
 
 # macOS
 .DS_Store
+
+# a clone left inside the working tree must never be committed
+/hstc-campus-sso-login/

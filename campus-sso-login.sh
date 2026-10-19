@@ -339,8 +339,9 @@ else
   # The captive portal either answers with a Location header or with a 200 page
   # whose body contains the redirect. Only accept a URL that carries the client
   # parameters - otherwise some unrelated URL in an error/XML page gets picked up.
-  CODE="$(curl -s -m 8 -A "$UA" -D "$WORK/probe.hdr" -o "$WORK/probe.body" \
-          -w '%{http_code}' "$PROBE" 2>/dev/null)"
+  rm -f "$WORK/probe.hdr" "$WORK/probe.body" "$WORK/probe.err"
+  CODE="$(curl -sS -m 8 -A "$UA" -D "$WORK/probe.hdr" -o "$WORK/probe.body" \
+          -w '%{http_code}' "$PROBE" 2>"$WORK/probe.err")"
   if [ "$CODE" = "204" ]; then log "already online, nothing to do"; exit 0; fi
   REDIR="$(LC_ALL=C grep -i '^location:' "$WORK/probe.hdr" 2>/dev/null | head -1 \
            | sed 's/^[Ll]ocation:[[:space:]]*//' | tr -d '\r')"
@@ -348,8 +349,11 @@ else
     REDIR="$(LC_ALL=C grep -oE "https?://[^'\"<> ]*wlanuserip=[^'\"<> ]*" "$WORK/probe.body" 2>/dev/null | head -1)"
   fi
   if [ -z "$REDIR" ]; then
-    log "probe returned HTTP ${CODE:-?} but no portal redirect was found"
+    log "probe $PROBE -> HTTP ${CODE:-000}, $(wc -c < "$WORK/probe.body" 2>/dev/null | tr -d ' ') bytes"
+    [ -s "$WORK/probe.err" ] && log "  curl: $(tr -d '\n' < "$WORK/probe.err")"
     log "first bytes: $(head -c 160 "$WORK/probe.body" 2>/dev/null | tr -d '\n')"
+    log "hint: HTTP 000 means the probe host itself was unreachable - no internet,"
+    log "      or a network that blocks it. Point CAMPUS_PROBE elsewhere to test."
     die "this machine does not look like it is on the campus network (ip $(local_ip 2>/dev/null))"
   fi
 fi
