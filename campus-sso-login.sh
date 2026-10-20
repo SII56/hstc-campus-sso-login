@@ -151,12 +151,21 @@ trap 'rm -f "$JAR" 2>/dev/null' EXIT
 online(){ [ "$(curl -s -o /dev/null -w '%{http_code}' -m 8 -A "$UA" "$PROBE" 2>/dev/null)" = "204" ]; }
 
 local_ip(){
+  # With several interfaces the first non-loopback address is often the wrong
+  # one (e.g. a wired LAN next to the campus Wi-Fi). Ask the kernel which source
+  # address it would use to reach the outside world instead.
   if command -v ip >/dev/null 2>&1; then
-    ip route get 1.1.1.1 2>/dev/null | LC_ALL=C grep -oE 'src [0-9.]+' | awk '{print $2}'
-  else
-    ipconfig getifaddr en0 2>/dev/null \
-      || ifconfig 2>/dev/null | awk '/inet /{print $2}' | LC_ALL=C grep -v '^127\.' | head -1
+    local a
+    a="$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)"
+    [ -n "$a" ] && { printf '%s\n' "$a"; return; }
   fi
+  local ifc
+  ifc="$(route -n get default 2>/dev/null | sed -n 's/.*interface: *//p' | head -1)"
+  if [ -n "$ifc" ] && command -v ipconfig >/dev/null 2>&1; then
+    a="$(ipconfig getifaddr "$ifc" 2>/dev/null)"
+    [ -n "$a" ] && { printf '%s\n' "$a"; return; }
+  fi
+  ifconfig 2>/dev/null | awk '/inet /&&!/127\.0\.0\.1/{sub(".*inet ","");sub(" .*","");print;exit}'
 }
 
 # Every portal jsonp call carries program_index / page_index / v / lang on top of
@@ -420,7 +429,10 @@ for base in "http://$PHOST:$EP_HTTP_PORT/eportal/portal" \
       --data-urlencode "wlan_ac_name=$ACNAME" \
       --data-urlencode "mac_type=$MAC_TYPE" \
       --data-urlencode "jsVersion=4.1" 2>"$WORK/create.err")"
-    [ -s "$WORK/create.hdr" ] || { log "  -> unreachable, skipping"; continue; }
+    if [ ! -s "$WORK/create.hdr" ]; then
+      log "  $base -> no response: $(tr -d '\n' < "$WORK/create.err" 2>/dev/null)"
+      continue
+    fi
     CREATE="$(cat "$WORK/create.body" 2>/dev/null)"
     log "cas/create @ $base -> HTTP ${CODE:-000}, ${#CREATE} bytes, indices=${PAGE_PROGRAM:-none}/${PAGE_INDEX:-none}"
     [ -s "$WORK/create.err" ] && log "  curl: $(tr -d '\n' < "$WORK/create.err")"
