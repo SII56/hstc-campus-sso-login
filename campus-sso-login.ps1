@@ -453,6 +453,13 @@ for ($hop = 0; $hop -lt 6; $hop++) {
     $st      = Status
     $casPage = BodyText
     Say ("cas page: HTTP {0}, {1} bytes, curl exit={2}" -f $st, $casPage.Length, $script:CurExit)
+    if ($script:CurErr -match 'certificate|\(60\)') {
+        Say '  the certificate did not verify. On a campus network this is almost'
+        Say '  always the pre-auth HTTPS interception (the AC hijacks 443 to show'
+        Say '  its portal page). Do NOT switch off verification for this: the'
+        Say '  password travels over exactly this connection.'
+        Say '  Retry in a few seconds, or open the portal page once in a browser.'
+    }
     if ($st -ge 300 -and $st -lt 400) {
         $loc = HdrVal 'Location'
         if ($loc -match 'ticket=ST-') { $ticketSeen = $true }

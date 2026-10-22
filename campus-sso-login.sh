@@ -451,7 +451,21 @@ for _hop in 1 2 3 4 5 6; do
   rm -f "$WORK/cas.hdr" "$WORK/cas.body" "$WORK/cas.err"
   curl -sS -m 15 -A "$UA" -c "$JAR" -b "$JAR" -D "$WORK/cas.hdr" -o "$WORK/cas.body" "$CAS_URL" 2>"$WORK/cas.err"
   CAS_PAGE="$(cat "$WORK/cas.body" 2>/dev/null)"
-  [ -s "$WORK/cas.hdr" ] || { log "cas page: unreachable"; break; }
+  if [ ! -s "$WORK/cas.hdr" ]; then
+    CERR="$(tr -d '\n' < "$WORK/cas.err" 2>/dev/null)"
+    log "cas page: no response from $(printf '%s' "$CAS_URL" | sed -E 's#^(https?://[^/]+).*#\1#')"
+    [ -n "$CERR" ] && log "  curl: $CERR"
+    case "$CERR" in
+      *certificate*|*'(60)'*)
+        log "  the certificate did not verify. On a campus network this is almost"
+        log "  always the pre-auth HTTPS interception (the AC hijacks 443 to show"
+        log "  its portal page). Do NOT switch off verification for this: the"
+        log "  password travels over exactly this connection."
+        log "  Retry in a few seconds, or open the portal page once in a browser."
+        ;;
+    esac
+    break
+  fi
   ST="$(LC_ALL=C head -1 "$WORK/cas.hdr" 2>/dev/null | sed -n 's#^HTTP/[0-9.]* \([0-9]*\).*#\1#p')"
   LOC="$(LC_ALL=C grep -i '^location:' "$WORK/cas.hdr" 2>/dev/null | head -1 | sed 's/^[Ll]ocation:[[:space:]]*//' | tr -d '\r')"
   log "cas page: HTTP ${ST:-?}, ${#CAS_PAGE} bytes, first hdr line: $(LC_ALL=C head -1 "$WORK/cas.hdr" 2>/dev/null | tr -d "\r")"
