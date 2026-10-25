@@ -430,7 +430,20 @@ for base in "http://$PHOST:$EP_HTTP_PORT/eportal/portal" \
       --data-urlencode "mac_type=$MAC_TYPE" \
       --data-urlencode "jsVersion=4.1" 2>"$WORK/create.err")"
     if [ ! -s "$WORK/create.hdr" ]; then
-      log "  $base -> no response: $(tr -d '\n' < "$WORK/create.err" 2>/dev/null)"
+      CERR="$(tr -d '\n' < "$WORK/create.err" 2>/dev/null)"
+      log "  $base -> no response: $CERR"
+      case "$CERR" in
+        *'(28)'*)
+          # A timeout means the packets were dropped, not that the port was
+          # wrong. Trying the other bases would just hammer a network that is
+          # already refusing us, so stop here.
+          log "  timed out - the network is dropping these ports. The other"
+          log "  candidates would only add more failed attempts, so stopping."
+          log "  Open the portal page in a browser to check the network first,"
+          log "  then run this again in a few minutes."
+          break
+          ;;
+      esac
       continue
     fi
     CREATE="$(cat "$WORK/create.body" 2>/dev/null)"
