@@ -373,7 +373,10 @@ getq(){ printf '%s' "$1" | sed -n "s/.*[?&]$2=\([^&]*\).*/\1/p"; }
 # Do not assume 801/802: some VLANs refuse those but serve the page on port 80.
 page_ports(){
   local html
-  html="$(curl -sS --connect-timeout 5 -m 8 -A "$UA" "$REDIR" 2>/dev/null)"
+  html="$(curl -sS --connect-timeout 5 -m 8 -A "$UA" "$REDIR" 2>"$WORK/page.err")"
+  if [ -z "$html" ] && [ -s "$WORK/page.err" ]; then
+    log "  page fetch failed: $(tr -d '\n' < "$WORK/page.err")"
+  fi
   local h t
   h="$(printf '%s' "$html" | LC_ALL=C sed -n 's/.*epHTTPPort *= *\([0-9][0-9]*\).*/\1/p' | head -1)"
   t="$(printf '%s' "$html" | LC_ALL=C sed -n 's/.*enHTTPSPort *= *\([0-9][0-9]*\).*/\1/p' | head -1)"
