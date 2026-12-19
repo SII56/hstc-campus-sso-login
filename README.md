@@ -4,7 +4,7 @@
 
 ## 快速开始
 
-连接韩师校园网后，[下载 v1.1.0 ZIP](https://github.com/SII56/hstc-campus-sso-login/archive/refs/tags/v1.1.0.zip) 并解压。首次使用可以直接打开菜单，无需创建密码配置文件。
+连接韩师校园网后，[下载 v1.1.1 ZIP](https://github.com/SII56/hstc-campus-sso-login/archive/refs/tags/v1.1.1.zip) 并解压。首次使用可以直接打开菜单，无需创建密码配置文件。
 
 - **Windows** 在解压目录中打开 PowerShell，运行 `.\campus-sso-login.cmd -Menu`。请将 `.cmd` 和 `.ps1` 保存在同一目录。
 - **macOS / Linux** 在解压目录中打开终端，运行 `chmod +x campus-sso-login.sh`，再运行 `./campus-sso-login.sh --menu`。需要 Bash、curl、OpenSSL 和 base64。
@@ -20,26 +20,26 @@ cd hstc-campus-sso-login
 
 ## Windows
 
-直接运行包装器就行：
+在 PowerShell 中打开项目目录，运行：
 
 ```
-campus-sso-login.cmd
+.\campus-sso-login.cmd
 ```
 
 不带参数就是登录（已在线会跳过）。想要菜单就加 `-Menu`：
 
 ```
-campus-sso-login.cmd -Menu             # 菜单
-campus-sso-login.cmd -Check            # 只看在不在线
-campus-sso-login.cmd -Sms -Mobile 138xxxxxxxx  # 短信登录（验证码发到手机）
-campus-sso-login.cmd -Init             # 生成 campus.conf.ps1
-campus-sso-login.cmd -DryRun           # 走完整条链路，但不提交密码
-campus-sso-login.cmd -Logout           # 注销
-campus-sso-login.cmd -Force            # 忽略在线状态，强制认证
-campus-sso-login.cmd -Help             # 列出全部选项
+.\campus-sso-login.cmd -Menu             # 菜单
+.\campus-sso-login.cmd -Check            # 只看在不在线
+.\campus-sso-login.cmd -Sms -Mobile 138xxxxxxxx  # 短信登录（验证码发到手机）
+.\campus-sso-login.cmd -Init             # 生成 campus.conf.ps1
+.\campus-sso-login.cmd -DryRun           # 走完整条链路，但不提交密码
+.\campus-sso-login.cmd -Logout           # 注销
+.\campus-sso-login.cmd -Force            # 忽略在线状态，强制认证
+.\campus-sso-login.cmd -Help             # 列出全部选项
 ```
 
-会提示输入学号和密码。
+未保存账号时，账号登录会依次提示输入学号和密码。
 
 > 直接调 `.ps1` 的话会被执行策略拦住，需要自己加参数：
 > `powershell -ExecutionPolicy Bypass -File .\campus-sso-login.ps1`

@@ -1,5 +1,14 @@
 # 更新日志
 
+## v1.1.1 · 2026-12-19
+
+- 修复 Windows 版读取 HTTP 状态码时与 `-Pc` 开关重名导致的类型转换错误。
+- 修复菜单把设备类型当作学号传入的问题。未配置账号时，登录和重连都会先询问学号，再询问密码。
+- 移除已停用的 Windows 门户诊断脚本，更新命令示例和配置模板。旧版用户用 ZIP 升级时请解压到新目录，避免保留旧文件。
+- 增加 PowerShell 离线回归测试，覆盖 HTTP 200、204、设备选项和账号提示顺序。
+
+[下载 v1.1.1 ZIP](https://github.com/SII56/hstc-campus-sso-login/archive/refs/tags/v1.1.1.zip) · [使用说明](https://github.com/SII56/hstc-campus-sso-login#快速开始)
+
 ## v1.1.0 · 2026-12-19
 
 本仓库的首个打包版本。已有 Git 工作副本的用户可以在项目目录运行 `git pull --ff-only`。首次使用请参阅 [快速开始](https://github.com/SII56/hstc-campus-sso-login#快速开始)。

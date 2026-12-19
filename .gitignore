@@ -4,7 +4,11 @@ campus.conf.ps1
 __pycache__/
 *.log
 
-# Local scratch
+# Local diagnostic output
+/portal-recon-*/
+*.jar
+*.headers
+*.har
 *.hdr
 *.body
 *.pem
@@ -12,6 +16,6 @@ __pycache__/
 # macOS
 .DS_Store
 
-# a clone left inside the working tree must never be committed
+# Local checkouts and archived diagnostic files
 /hstc-campus-sso-login/
 hs-probe/

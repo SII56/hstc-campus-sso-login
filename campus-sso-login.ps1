@@ -163,12 +163,6 @@ function Wait-NetworkState([string]$Target, [string]$Phase) {
 }
 
 # ---------------------------------------------------------------- logout
-# This deployment's portal does not use /drcom/logout: with unBindMac=1 its page
-# calls user.unbind_mac(), which posts to mac/unbind with unbind_type=1. Taken
-# from the page's own traffic:
-#   GET :802/eportal/portal/mac/unbind?user_account=..&wlan_user_mac=000000000000
-#       &wlan_user_ip=..&wlan_user_ipv6=::&unbind_type=1&...
-#   GET :802/eportal/portal/cas/logout?wlan_user_ip=..  -> follow the switch_uri
 function Get-LocalIp {
     try {
         return (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
@@ -324,9 +318,9 @@ function Show-Menu {
     # Carry the chosen terminal type down to the child so what the status bar
     # shows is what the login actually sends.
     while ($true) {
-        # Recomputed every round so the switch below takes effect immediately.
-        $typeArg = @()
-        if ($MacType -eq 1) { $typeArg = @('-Mp') } elseif ($MacType -eq 0) { $typeArg = @('-Pc') }
+        # Array splatting would bind '-Mp' or '-Pc' to the positional User parameter.
+        $typeArg = @{}
+        if ($MacType -eq 1) { $typeArg.Mp = $true } elseif ($MacType -eq 0) { $typeArg.Pc = $true }
         Write-Host ''
         Write-Host '  HSTC Campus Network'
         Write-Host '  --------------------------------------------------'
@@ -389,14 +383,14 @@ if ($Redirect) {
 }
 else {
     RunCurl -Stage 'discovery' -Extra @($Probe)
-    $pc = Status
-    if ($pc -eq 204) { Say 'Already online. No sign-in needed.'; Bye 0 }
+    $probeStatus = Status
+    if ($probeStatus -eq 204) { Say 'Already online. No sign-in needed.'; Bye 0 }
     $redir = HdrVal 'Location'
     # Only accept a URL that carries the client parameters; otherwise an unrelated
     # URL from an error/XML page would be picked up (e.g. an XML namespace).
     if (-not $redir) { $redir = ([regex]::Match((BodyText), "https?://[^'`"<> ]*wlanuserip=[^'`"<> ]*")).Value }
     if (-not $redir) {
-        Show-Detail ("probe HTTP status = {0}" -f $pc)
+        Show-Detail ("probe HTTP status = {0}" -f $probeStatus)
         Show-Detail ("curl exit = {0}" -f $script:CurExit)
         Die 'Campus portal not detected. Check your campus connection and DNS settings.'
     }
@@ -606,12 +600,12 @@ if (-not $User -and $Interactive) {
     $u = Read-Host 'Student/Staff ID'
     if ($u) { $User = $u.Trim() }
 }
+if (-not $User) { Die 'No account (-User / CAMPUS_USER / campus.conf.ps1 / prompt)' }
 if (-not $Pass -and $Interactive) {
     $sec  = Read-Host 'Unified-auth password' -AsSecureString
     $Pass = [Runtime.InteropServices.Marshal]::PtrToStringBSTR(
                 [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))
 }
-if (-not $User) { Die 'No account (-User / CAMPUS_USER / campus.conf.ps1 / prompt)' }
 if (-not $Pass) { Die 'No password (-Pass / CAMPUS_PASS / campus.conf.ps1 / prompt)' }
 
 # ---------------------------------------------------------------- 4. RSA encrypt

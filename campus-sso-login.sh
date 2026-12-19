@@ -1,67 +1,13 @@
 #!/usr/bin/env bash
+# HSTC campus network login for Bash (Linux and macOS).
+# Run without arguments to sign in, or use --menu and --help.
+# Read credentials from campus.conf, the environment, or an interactive prompt.
+# Use --init only if you want to store a plaintext password.
 #
-# campus-sso-login.sh - headless campus-network login for the HSTC Dr.COM portal
-# that fronts the school CAS single sign-on ("unified identity").
-#
-#   portal : http://rz.hstc.edu.cn/    (same host as http://192.168.2.34/)
-#   CAS    : https://hscas.hstc.edu.cn/cas/
-#
-# How the flow was derived (from the portal's own JavaScript, not guesswork):
-#
-#   1) While unauthenticated, http://connect.rom.miui.com/generate_204 is
-#      intercepted and answered with 200 + a redirect page:
-#        <script>top.self.location.href='https://rz.hstc.edu.cn/a79.htm
-#          ?wlanuserip=..&usermac=..&wlanacip=..&wlanacname=..&...'</script>
-#      Those four values identify this client. The backend does NOT validate
-#      them (it echoes whatever you send), so they must come from the real
-#      redirect, otherwise the session gets bound to the wrong IP/MAC.
-#
-#   2) The portal page template registers an authorisation link:
-#        GET {portal_api}cas/create?login_method=1
-#              &wlan_user_ip=..&wlan_user_mac=..&wlan_ac_ip=..&wlan_ac_name=..
-#        -> {"result":1,"authorize_uri":"https://.../cas/login?service=<urlenc>"}
-#
-#   3) CAS serves its login page with a per-session `execution` token. The RSA
-#      public key is at /cas/jwt/publicKey; the password is encrypted with
-#      PKCS#1 v1.5 and prefixed with "__RSA__" (that is what JSEncrypt does).
-#      Form fields: username, password, execution, _eventId=submit,
-#      geolocation, mfaState, currentMenu=1, failN=-1
-#
-#   4) A successful POST redirects to  service?ticket=ST-...  and the portal
-#      then completes the network authentication.
-#
-# Logging out is NOT the usual /drcom/logout. A HAR capture of this deployment's
-# own portal page showed that with unBindMac=1 it calls user.unbind_mac() instead:
-#      GET <portal>:802/eportal/portal/mac/unbind
-#            ?user_account=..&wlan_user_mac=000000000000&wlan_user_ip=..
-#            &wlan_user_ipv6=::&unbind_type=1&...
-#      GET <portal>:802/eportal/portal/cas/logout?wlan_user_ip=..
-#            -> then follow the returned switch_uri to clear the CAS session
-# /drcom/logout answers "Logout Error(no webmode)" for a session created via CAS.
-#
-# If CAS already trusts this client (IP-level SSO, or the authorisation link it
-# just registered) it returns a ticket straight away, with no login form at all.
-# That path is handled as well, and needs no credentials.
-#
-# Usage:
-#   ./campus-sso-login.sh            login if not already online
-#   ./campus-sso-login.sh --menu     force the interactive menu (also shown
-#                                    automatically when run with no arguments
-#                                    from a terminal)
-#   ./campus-sso-login.sh --check    only report the online state
-#   ./campus-sso-login.sh --logout   log out (unbind MAC, then CAS sign-off)
-#   ./campus-sso-login.sh --force    ignore the online state
-#   ./campus-sso-login.sh --dry-run  walk the chain, never submit a password
-#   ./campus-sso-login.sh --sms 138xxxxxxxx
-#                                    log in with an SMS code instead of a password
-#                                    (interactive: the code is sent to your phone)
-#
-# Configuration: campus.conf next to this script, or environment variables
-#   CAMPUS_USER / CAMPUS_PASS. Credentials are only requested when the CAS login
-#   form is actually needed (prompted on a TTY, password is not echoed).
-#   Nothing is written to disk: the password only ever lives in this process,
-#   and the cookie jar is deleted on exit.
-#
+# The portal supplies a CAS authorization URL. An existing CAS session can
+# return a ticket immediately. Verify internet access after either login path.
+# Sign-out checks for the campus portal and cannot confirm browser CAS state.
+
 set -u
 umask 077                      # cookie jar and dumps stay private to this user
 
@@ -265,10 +211,7 @@ logout_now(){
   cip="$(printf '%s' "$st" | LC_ALL=C sed -n 's/.*"ss5":"\([^"]*\)".*/\1/p')"
   [ -n "$cip" ] || cip="$(local_ip)"
 
-  # 1) Unbind the terminal MAC. THIS is the call that actually drops the session.
-  #    (The web-mode /drcom/logout endpoint is never used by this deployment:
-  #     with unBindMac=1 the page calls user.unbind_mac() instead, which posts
-  #     unbind_type=1 here.)
+  # Unbind this terminal before checking whether CAS sign-out is needed.
   timed_curl unbind -sS -m 12 -A "$UA" -H "Referer: $ref" -G "$base/mac/unbind" \
         --data-urlencode "callback=dr$rnd" \
         --data-urlencode "user_account=${uid:-}" \
