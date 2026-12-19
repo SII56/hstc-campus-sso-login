@@ -1,5 +1,7 @@
 # Never commit credentials or logs
 campus.conf
+campus.conf.ps1
+__pycache__/
 *.log
 
 # Local scratch
@@ -12,3 +14,4 @@ campus.conf
 
 # a clone left inside the working tree must never be committed
 /hstc-campus-sso-login/
+hs-probe/

@@ -72,9 +72,23 @@ if (Test-Path $ConfFile) {
     if ($CAMPUS_MAC_TYPE) { $MacType = [int]$CAMPUS_MAC_TYPE }
 }
 
-function Say([string]$m) { Write-Host ("{0} {1}" -f (Get-Date -Format 'HH:mm:ss'), $m) }
+# -Debug is a common parameter supplied by CmdletBinding.
+$showDebug = [bool]$PSBoundParameters['Debug']
+$DebugPreference = 'SilentlyContinue'
+$logFile = Join-Path $env:TEMP 'campus-sso-login.log'
+function Say([string]$m, [bool]$visible = $true) {
+    $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'
+    if ($visible) { Write-Host ("{0} {1}" -f $stamp.Substring(11), $m) }
+    try {
+        [IO.File]::AppendAllText($logFile, "$stamp $m" + [Environment]::NewLine)
+    } catch {
+        if ($showDebug) { Write-Warning 'Could not append to the diagnostic log.' }
+    }
+}
+function Show-Info([string]$m) { Say "  [info] $m" }
+function Show-Detail([string]$m) { Say "  [debug] $m" $showDebug }
 function Bye([int]$Code) { Remove-Item $Jar -ErrorAction SilentlyContinue; exit $Code }
-function Die([string]$m) { Write-Host ("ERROR: {0}" -f $m) -ForegroundColor Red; Bye 1 }
+function Die([string]$m) { Say "ERROR: $m"; Bye 1 }
 
 if (-not (Test-Path $WorkDir)) { New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null }
 if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
@@ -89,7 +103,7 @@ $script:SslNoRevoke = ($script:CurlVer -match 'Schannel')
 
 # ---------------------------------------------------------------- HTTP helpers
 function RunCurl {
-    param([string[]]$Extra, [string]$Label = 'curl', [string]$Referer = '')
+    param([string]$Stage, [string[]]$Extra, [string]$Referer = '')
     Remove-Item $Hdr, $Body -ErrorAction SilentlyContinue
     $errFile = Join-Path $WorkDir 'curl.err'
     Remove-Item $errFile -ErrorAction SilentlyContinue
@@ -97,10 +111,12 @@ function RunCurl {
     if ($script:SslNoRevoke) { $a += '--ssl-no-revoke' }
     if ($Referer) { $a += @('-H', "Referer: $Referer") }
     $a += $Extra
+    $timer = [Diagnostics.Stopwatch]::StartNew()
     & curl.exe @a 2>$errFile | Out-Null
     $script:CurExit = $LASTEXITCODE
+    $timer.Stop()
+    Show-Detail "[timing] $Stage $($timer.ElapsedMilliseconds)ms $script:CurExit"
     if (Test-Path $errFile) { $script:CurErr = ([IO.File]::ReadAllText($errFile)).Trim() } else { $script:CurErr = '' }
-    if (Test-Path $Body)    { $script:CurSize = (Get-Item $Body).Length }              else { $script:CurSize = 0 }
 }
 function Status {
     $l = Get-Content $Hdr -TotalCount 1 -ErrorAction SilentlyContinue
@@ -118,8 +134,32 @@ function BodyText {
     return ''
 }
 function Test-Online {
-    RunCurl -Extra @($Probe) -Label 'probe'
+    RunCurl -Stage 'probe' -Extra @($Probe)
     return ((Status) -eq 204)
+}
+
+function Wait-NetworkState([string]$Target, [string]$Phase) {
+    $delays = @(500, 750, 1000)
+    if ($Phase -eq 'logout') { $delays = @(500, 1000, 1500) }
+    foreach ($ms in $delays) {
+        Show-Detail "Waiting ${ms}ms ($Phase)."
+        Start-Sleep -Milliseconds $ms
+        RunCurl -Stage 'probe' -Extra @('--max-time', '3', $Probe)
+        $state = 'unknown'
+        if ($script:CurExit -eq 0) {
+            $statusCode = Status
+            if ($statusCode -eq 204) { $state = 'online' }
+            elseif ($statusCode -in 200,301,302,303,307,308) {
+                $response = (HdrVal 'Location') + ' ' + (BodyText)
+                if ($response -match 'wlanuserip=' -and $response -match 'usermac=') {
+                    $state = 'portal'
+                }
+            }
+        }
+        if ($state -eq $Target) { break }
+        Show-Detail "Network check: $state."
+    }
+    return $state
 }
 
 # ---------------------------------------------------------------- logout
@@ -147,7 +187,7 @@ function Get-PageIndices([string]$Base, [string]$ClientIp) {
     $script:PageIndex   = ''
     if (-not $ClientIp -or -not $Base) { return }
     $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ClientIp))
-    RunCurl -Extra @("$Base/page/loadConfig?callback=cb&program_index=&wlan_user_ip=$b64&wlan_ac_ip=&wlan_user_ipv6=&jsVersion=4.1") -Label 'loadConfig'
+    RunCurl -Stage 'config' -Extra @("$Base/page/loadConfig?callback=cb&program_index=&wlan_user_ip=$b64&wlan_ac_ip=&wlan_user_ipv6=&jsVersion=4.1")
     $r  = BodyText
     $m1 = [regex]::Match($r, '"program_index":"([^"]*)"')
     $m2 = [regex]::Match($r, '"page_index":"([^"]*)"')
@@ -156,6 +196,7 @@ function Get-PageIndices([string]$Base, [string]$ClientIp) {
 }
 
 function Do-Logout {
+    Say 'Signing out...'
     $h    = ([regex]::Match($Portal, '^https?://([^/]+)')).Groups[1].Value -replace ':\d+$', ''
     $base = "https://${h}:$EpHttpsPort/eportal/portal"
     $ref  = "https://${h}/"
@@ -163,16 +204,15 @@ function Do-Logout {
 
     # Ask the portal who we are: uid is the account, ss5 is the client IP as the
     # portal itself sees it. Both are needed by the unbind call below.
-    RunCurl -Extra @("$Portal/drcom/chkstatus?callback=cb&jsVersion=4.2.2") -Label 'chkstatus'
+    RunCurl -Stage 'status' -Extra @("$Portal/drcom/chkstatus?callback=cb&jsVersion=4.2.2")
     $st  = BodyText
     $uid = ([regex]::Match($st, '"uid":"([^"]*)"')).Groups[1].Value
     $cip = ([regex]::Match($st, '"ss5":"([^"]*)"')).Groups[1].Value
     if (-not $cip) { $cip = Get-LocalIp }
     Get-PageIndices $base $cip
-    Say "portal sees us as uid=$(if ($uid) { $uid } else { '?' }) ip=$(if ($cip) { $cip } else { '?' })"
 
     # 1) Unbind the terminal MAC - this is the call that actually drops the session.
-    RunCurl -Extra @('-G', "$base/mac/unbind",
+    RunCurl -Stage 'unbind' -Extra @('-G', "$base/mac/unbind",
         '--data-urlencode', "callback=dr$rnd",
         '--data-urlencode', "user_account=$uid",
         '--data-urlencode', 'wlan_user_mac=000000000000',
@@ -183,32 +223,38 @@ function Do-Logout {
         '--data-urlencode', "program_index=$($script:PageProgram)",
         '--data-urlencode', "page_index=$($script:PageIndex)",
         '--data-urlencode', "v=$((Get-Random -Minimum 500 -Maximum 10500))",
-        '--data-urlencode', 'lang=zh-cn') -Label 'mac/unbind' -Referer $ref
-    Say "mac/unbind   -> $(BodyText)"
+        '--data-urlencode', 'lang=zh-cn') -Referer $ref
 
-    Start-Sleep -Seconds 2
-    if (-not (Test-Online)) { Say 'logged out'; Bye 0 }
+    $state = Wait-NetworkState 'portal' 'unbind'
+    if ($state -eq 'portal') {
+        Show-Info 'Campus portal confirmed. CAS sign-out was not requested.'
+        Say 'Signed out.'
+        Bye 0
+    }
+    if ($state -eq 'unknown') { Say 'Network check inconclusive. Sign-out could not be confirmed.'; Bye 2 }
 
+    Show-Info "Internet still reachable. Continuing with CAS sign-out."
     # 2) CAS single sign-on sign-off, then follow the returned switch_uri.
-    RunCurl -Extra @('-G', "$base/cas/logout",
+    RunCurl -Stage 'logout' -Extra @('-G', "$base/cas/logout",
         '--data-urlencode', "callback=dr$($rnd + 1)",
         '--data-urlencode', "wlan_user_ip=$cip",
         '--data-urlencode', 'jsVersion=4.2.2',
         '--data-urlencode', "program_index=$($script:PageProgram)",
         '--data-urlencode', "page_index=$($script:PageIndex)",
         '--data-urlencode', "v=$((Get-Random -Minimum 500 -Maximum 10500))",
-        '--data-urlencode', 'lang=zh-cn') -Label 'cas/logout' -Referer $ref
+        '--data-urlencode', 'lang=zh-cn') -Referer $ref
     $r2 = BodyText
-    Say "cas/logout   -> $r2"
     $sw = ([regex]::Match($r2, '"switch_uri":"([^"]*)"')).Groups[1].Value -replace '\\/', '/'
     if ($sw) {
-        Say "cas logout redirect -> $sw"
-        RunCurl -Extra @($sw) -Label 'cas logout'
+        RunCurl -Stage 'signout-redirect' -Extra @($sw)
     }
 
-    Start-Sleep -Seconds 3
-    if (Test-Online) { Say 'still online after logout'; Bye 2 }
-    Say 'logged out'
+    if ((Wait-NetworkState 'portal' 'logout') -ne 'portal') {
+        Say 'Sign-out could not be confirmed. Check your campus connection.'
+        Bye 2
+    }
+    Show-Info 'Campus portal confirmed. CAS sign-out requested, session status unverified.'
+    Say 'Signed out.'
     Bye 0
 }
 
@@ -256,7 +302,7 @@ if ($Help) {
     Write-Host ''
     Write-Host '    (no option)     log in; skip if already online'
     Write-Host '    -Menu           interactive menu'
-    Write-Host '    -Sms <mobile>   log in with an SMS code sent to your phone'
+    Write-Host '    -Sms -Mobile <mobile>  log in with an SMS code sent to your phone'
     Write-Host '    -Check          only report the online state'
     Write-Host '    -Mp             report as a phone (default, 2 device slots)'
     Write-Host '    -Pc             report as a PC (1 device slot)'
@@ -264,6 +310,7 @@ if ($Help) {
     Write-Host '    -Logout         log out (unbind MAC, then CAS sign-off)'
     Write-Host '    -Force          ignore the online state'
     Write-Host '    -DryRun         walk the chain but never submit a password'
+    Write-Host '    -Debug          show waits, retries and request timings'
     Write-Host '    -Help           show this list'
     Write-Host ''
     Bye 0
@@ -281,44 +328,46 @@ function Show-Menu {
         $typeArg = @()
         if ($MacType -eq 1) { $typeArg = @('-Mp') } elseif ($MacType -eq 0) { $typeArg = @('-Pc') }
         Write-Host ''
-        Write-Host '  hstc-campus-sso-login'
+        Write-Host '  HSTC Campus Network'
         Write-Host '  --------------------------------------------------'
-        if (Test-Online) { Write-Host '   network : ONLINE' }
-        else             { Write-Host '   network : offline (not authenticated)' }
-        Write-Host ("   portal  : {0}" -f $Portal)
+        if (Test-Online) { Write-Host '   Network   Online' }
+        else             { Write-Host '   Network   Internet access not confirmed' }
         switch ($MacType) {
-            1       { Write-Host '   device  : phone  (2 slots)' }
-            0       { Write-Host '   device  : PC     (1 slot)' }
-            default { Write-Host ("   device  : type {0} (unverified)" -f $MacType) }
+            1       { Write-Host '   Device    Phone (2 slots)' }
+            0       { Write-Host '   Device    PC (1 slot)' }
+            default { Write-Host ("   Device    Type {0} (unverified)" -f $MacType) }
         }
         Write-Host '  --------------------------------------------------'
-        Write-Host '   1) login                (skip if already online)'
-        Write-Host '   2) login with an SMS code'
-        Write-Host '   3) check status'
-        Write-Host '   4) logout'
-        Write-Host '   5) re-authenticate      (logout, then login again)'
-        Write-Host ("   6) switch device type   (now: {0})" -f $(if ($MacType -eq 1) { 'phone' } else { 'PC' }))
-        Write-Host '   7) create campus.conf.ps1  (saves your password to disk)'
-        Write-Host '   h) all options'
-        Write-Host '   0) quit'
+        Write-Host '   1) Sign in'
+        Write-Host '   2) Sign in with an SMS code'
+        Write-Host '   3) Check connection'
+        Write-Host '   4) Sign out'
+        Write-Host '   5) Reconnect (sign out and back in)'
+        Write-Host ("   6) Switch device type (current: {0})" -f $(if ($MacType -eq 1) { 'phone' } else { 'PC' }))
+        Write-Host '   7) Create campus.conf.ps1  (stores password in plain text)'
+        Write-Host '   h) Help'
+        Write-Host '   0) Quit'
         Write-Host ''
-        $pick = Read-Host '  choice'
+        $pick = Read-Host '  Choose an option'
         if ($pick -eq '0') { return }
         if ($pick -eq '6') {
             if ($MacType -eq 1) { $MacType = 0 } else { $MacType = 1 }
             continue
         }
         switch ($pick) {
-            '1' { & $self -Login @typeArg }
-            '2' { & $self -Sms @typeArg }
-            '3' { & $self -Check }
-            '4' { & $self -Logout }
-            '5' { & $self -Logout; & $self -Login @typeArg }
-            '7' { & $self -Init }
-            'h' { & $self -Help }
-            default { Write-Host '  not an option'; continue }
+            '1' { & $self -Debug:$showDebug -Login @typeArg }
+            '2' { & $self -Debug:$showDebug -Sms @typeArg }
+            '3' { & $self -Debug:$showDebug -Check }
+            '4' { & $self -Debug:$showDebug -Logout }
+            '5' {
+                & $self -Debug:$showDebug -Logout
+                if ($LASTEXITCODE -eq 0) { & $self -Debug:$showDebug -Login @typeArg }
+            }
+            '7' { & $self -Debug:$showDebug -Init }
+            'h' { & $self -Debug:$showDebug -Help }
+            default { Write-Host '  Invalid choice. Try again.'; continue }
         }
-        $null = Read-Host '  ---- press Enter to return to the menu ----'
+        $null = Read-Host '  Press Enter to return to the menu'
     }
 }
 
@@ -327,10 +376,231 @@ if ($Menu) {
     Bye 0
 }
 
-if (-not $Force -and (Test-Online)) { Say 'Already online, nothing to do'; Bye 0 }
-if ($Check) { Say 'Not online'; Bye 1 }
-if ($DryRun) { $Force = $true }
+if ($Check) {
+    if (Test-Online) { Say 'Already online. No sign-in needed.'; Bye 0 }
+    Say 'Not online'; Bye 1
+}
+if ($Redirect -and -not $Force -and (Test-Online)) { Say 'Already online. No sign-in needed.'; Bye 0 }
+Say 'Contacting the campus portal...'
 
+# ---------------------------------------------------------------- 1. portal redirect
+if ($Redirect) {
+    $redir = $Redirect
+}
+else {
+    RunCurl -Stage 'discovery' -Extra @($Probe)
+    $pc = Status
+    if ($pc -eq 204) { Say 'Already online. No sign-in needed.'; Bye 0 }
+    $redir = HdrVal 'Location'
+    # Only accept a URL that carries the client parameters; otherwise an unrelated
+    # URL from an error/XML page would be picked up (e.g. an XML namespace).
+    if (-not $redir) { $redir = ([regex]::Match((BodyText), "https?://[^'`"<> ]*wlanuserip=[^'`"<> ]*")).Value }
+    if (-not $redir) {
+        Show-Detail ("probe HTTP status = {0}" -f $pc)
+        Show-Detail ("curl exit = {0}" -f $script:CurExit)
+        Die 'Campus portal not detected. Check your campus connection and DNS settings.'
+    }
+}
+
+function Get-Q([string]$u, [string]$n) {
+    $m = [regex]::Match($u, "[?&]$([regex]::Escape($n))=([^&]*)")
+    if ($m.Success) { return $m.Groups[1].Value } else { return $null }
+}
+
+$phost  = ([regex]::Match($redir, '^https?://([^/]+)')).Groups[1].Value -replace ':\d+$', ''
+# Some ACs hand out the parameters URL-encoded (wlanssid=HSTC%5FWIFI,
+# wlanacname=AC1%5FMaster, wlanacip=172%2E16%2E100%2E11), others do not.
+function URL-Dec([string]$s) { if ($s) { return [uri]::UnescapeDataString($s) } return $s }
+$wip    = URL-Dec (Get-Q $redir 'wlanuserip')
+# The client MAC is called usermac on some ACs and wlanusermac on others.
+$umac   = (Get-Q $redir 'usermac') -replace '[:-]', ''
+if (-not $umac) { $umac = (Get-Q $redir 'wlanusermac') -replace '[:-]', '' }
+$acip   = URL-Dec (Get-Q $redir 'wlanacip')
+$acname = URL-Dec (Get-Q $redir 'wlanacname')
+if (-not $wip -or -not $umac) { Die "The portal did not provide device details. Reconnect to campus Wi-Fi or Ethernet and retry." }
+
+function Read-PortalPort([string]$Text, [string]$Key) {
+    $pattern = '(?m)(?<![\w$])' + $Key + '\s*=\s*([0-9]{1,5})\s*(?:;|$)'
+    foreach ($matchPort in [regex]::Matches($Text, $pattern)) {
+        $value = [int]$matchPort.Groups[1].Value
+        if ($value -ge 1 -and $value -le 65535) { return $value }
+    }
+}
+
+# ---------------------------------------------------------------- 2. cas/create
+$authz = ''
+$tried = @{}
+Show-Detail "Portal ports: HTTP $EpPort / HTTPS $EpHttpsPort (initial)"
+foreach ($phase in 'initial', 'fallback') {
+    if ($phase -eq 'fallback') {
+        Show-Detail 'Checking the portal page for alternative ports...'
+        RunCurl -Stage 'portal-page' -Extra @($redir)
+        $pageHtml = BodyText
+        $pageStatus = Status
+        if ($script:CurExit -ne 0) {
+            Show-Detail "Portal page request failed."
+        } elseif ($pageStatus -ne 200 -or -not $pageHtml) {
+            Show-Detail "No usable portal page (HTTP $pageStatus)."
+        } else {
+            $httpPort = Read-PortalPort $pageHtml 'epHTTPPort'
+            $httpsPort = Read-PortalPort $pageHtml 'enHTTPSPort'
+            $pagePattern = '^https://rz[.]hstc[.]edu[.]cn(:443)?/[^/?#]+([?].*)?$'
+            $tagPattern = '<script\s+src\s*=\s*["''](?:[.]/|/)?a41[.]js([?]version=[0-9]+)?["'']'
+            if ((-not $httpPort -or -not $httpsPort) -and $redir -cmatch $pagePattern -and $pageHtml -cmatch $tagPattern) {
+                $asset = 'https://rz.hstc.edu.cn/a41.js' + $Matches[1]
+                Show-Detail 'Checking a41.js for missing port settings...'
+                RunCurl -Stage 'portal-config' -Extra @('--max-time','8','--max-filesize','1048576',$asset)
+                if ($script:CurExit -eq 0 -and (Status) -eq 200) {
+                    $configText = BodyText
+                    if (-not $httpPort) { $httpPort = Read-PortalPort $configText 'epHTTPPort' }
+                    if (-not $httpsPort) { $httpsPort = Read-PortalPort $configText 'enHTTPSPort' }
+                } else {
+                    Show-Detail 'Portal configuration unavailable.'
+                }
+            }
+            if ($httpPort) { $EpPort = $httpPort }
+            if ($httpsPort) { $EpHttpsPort = $httpsPort }
+            $source = if ($httpPort -and $httpsPort) { 'detected' }
+                      elseif ($httpPort) { 'HTTP detected, HTTPS fallback' }
+                      elseif ($httpsPort) { 'HTTP fallback, HTTPS detected' }
+                      else { 'no usable port settings found' }
+            Show-Detail "Portal ports: HTTP $EpPort / HTTPS $EpHttpsPort ($source)"
+        }
+    }
+    $bases = foreach ($portalHost in $phost, 'rz.hstc.edu.cn') {
+        "http://${portalHost}:$EpPort/eportal/portal"
+        "https://${portalHost}:$EpHttpsPort/eportal/portal"
+    }
+    if ($phase -eq 'fallback') { $bases += "http://${phost}:80/eportal/portal" }
+    foreach ($base in $bases) {
+        if ($tried.ContainsKey($base)) { continue }
+        $tried[$base] = $true
+        Show-Detail "Trying portal port $(([uri]$base).Port)"
+        Get-PageIndices $base $wip
+        RunCurl -Stage 'authorization' -Extra @('-G', "$base/cas/create",
+            '--data-urlencode', 'callback=cb',
+            '--data-urlencode', "program_index=$($script:PageProgram)",
+            '--data-urlencode', "page_index=$($script:PageIndex)",
+            '--data-urlencode', "v=$((Get-Random -Minimum 500 -Maximum 10500))",
+            '--data-urlencode', 'lang=zh-cn',
+            '--data-urlencode', 'login_method=1',
+            '--data-urlencode', "wlan_user_ip=$wip",
+            '--data-urlencode', "wlan_user_mac=$umac",
+            '--data-urlencode', "wlan_ac_ip=$acip",
+            '--data-urlencode', "wlan_ac_name=$acname",
+            '--data-urlencode', "mac_type=$MacType",
+            '--data-urlencode', 'jsVersion=4.1') -Referer $redir
+        $create = BodyText
+        $st     = Status
+        Show-Info "Portal authorization: HTTP $st"
+        $m = [regex]::Match($create, '"authorize_uri":"([^"]*)"')
+        if ($m.Success) { $authz = $m.Groups[1].Value -replace '\\/', '/'; break }
+    }
+    if ($authz) { break }
+}
+if (-not $authz) { Die 'Could not start sign-in. Check the campus portal and retry.' }
+Say 'Signing in...'
+
+# ---------------------------------------------------------------- 3. execution token
+# CAS often answers 302 first (dropping a session cookie) before serving the login
+# page, so follow a few hops manually and keep the cookie jar.
+$casUrl  = $authz
+$casPage = ''
+$ticketSeen = $false
+for ($hop = 0; $hop -lt 6; $hop++) {
+    RunCurl -Stage 'sign-in-page' -Extra @('-c', $Jar, '-b', $Jar, $casUrl) | Out-Null
+    $st      = Status
+    $casPage = BodyText
+    Show-Info "Sign-in page: HTTP $st"
+    if ($script:CurErr -match 'certificate|\(60\)') {
+        Say 'Certificate verification failed. Check the campus network and retry.'
+    }
+    if ($st -ge 300 -and $st -lt 400) {
+        $loc = HdrVal 'Location'
+        if ($loc -match 'ticket=ST-') { $ticketSeen = $true }
+        if (-not $loc) { break }
+        if ($loc -notmatch '^https?://') {
+            $origin = ([regex]::Match($casUrl, '^https?://[^/]+')).Value
+            if ($loc.StartsWith('/')) { $loc = $origin + $loc } else { $loc = $origin + '/' + $loc }
+        }
+        $casUrl = $loc
+        continue
+    }
+    break
+}
+[IO.File]::WriteAllText((Join-Path $WorkDir 'cas-login.html'), $casPage, [Text.Encoding]::UTF8)
+
+if (-not $casPage) {
+    Show-Detail ("curl exit    : {0}" -f $script:CurExit)
+    Show-Detail ("curl version : " + $script:CurlVer)
+    Show-Detail ("ssl-no-revoke: " + $script:SslNoRevoke)
+    Die 'CAS page is empty - the CAS server was not reached'
+}
+
+# If CAS already trusted this client (IP-level SSO, or the authorization link that
+# cas/create just registered) it hands out a ticket immediately and there is no
+# login form at all. In that case go straight to the connectivity check.
+if ($ticketSeen) {
+    Show-Info 'CAS issued a ticket without prompting for credentials'
+    if ((Wait-NetworkState 'online' 'verification') -eq 'online') { Say 'Connected. Internet access verified.'; Bye 0 }
+    Show-Detail 'Ticket was seen but the probe is still not 204; falling back to the login form'
+}
+
+$m = [regex]::Match($casPage, 'name="execution"\s+value="([^"]+)"')
+if (-not $m.Success) {
+    Die "Could not read the sign-in form. Open the campus portal in a browser and retry."
+}
+$exec = $m.Groups[1].Value
+
+function Complete-Login([string]$hint) {
+    Say 'Checking internet access...'
+    if ((Wait-NetworkState 'online' 'verification') -eq 'online') { Say 'Connected. Internet access verified.'; Bye 0 }
+    Say "Could not confirm internet access. Check $hint and try again."
+    Bye 2
+}
+
+# ---------------------------------------------------------------- 4a. SMS login
+# The code is delivered to the phone, so this path is interactive by nature.
+# Flow: POST /cas/passwordlessTokenSend (username=<mobile>), then submit the fm2
+# form with _eventId=submitPasswordlessToken and the code in the "password" field.
+if ($Sms) {
+    $mob = $Mobile
+    if (-not $mob -and $Interactive) { $mob = (Read-Host 'Mobile number').Trim() }
+    if (-not $mob) { Die 'no mobile number given (-Sms -Mobile 138xxxxxxxx)' }
+
+    if ($DryRun) {
+        Say 'Dry run complete. No SMS sent.'
+        Bye 0
+    }
+
+    Say 'Requesting a verification code...'
+    RunCurl -Stage 'sms-send' -Extra @('-X', 'POST', "$CasBase/passwordlessTokenSend",
+        '-H', 'X-Requested-With: XMLHttpRequest',
+        '--data-urlencode', "username=$mob") -Referer $authz
+    $send = BodyText
+    if ($send -match '"error"') { Die "the portal refused to send a code. Check the phone number and try again." }
+
+    $smsCode = Read-Host 'SMS code from your phone'
+    if (-not $smsCode) { Die 'no SMS code entered' }
+
+    RunCurl -Stage 'sms-submit' -Extra @('-L', '--max-redirs', '10',
+        '-H', ("Origin: " + ($CasBase -replace '/cas$', '')),
+        '--data-urlencode', "username=$mob",
+        '--data-urlencode', "password=$smsCode",
+        '--data-urlencode', 'captcha=',
+        '--data-urlencode', 'currentMenu=2',
+        '--data-urlencode', '_eventId=submitPasswordlessToken',
+        '--data-urlencode', "execution=$exec",
+        '--data-urlencode', 'geolocation=',
+        '--data-urlencode', 'failN=-1',
+        $authz) -Referer $authz
+
+    $allHdr = Get-Content $Hdr -Raw -ErrorAction SilentlyContinue
+    if ($allHdr -match 'ticket=ST-') { Show-Info 'CAS issued a ticket' }
+    else { Show-Info 'no ticket seen (see last.hdr)' }
+
+    Complete-Login 'the SMS code'
+}
 
 if (-not $User -and $Interactive) {
     $u = Read-Host 'Student/Staff ID'
@@ -344,219 +614,8 @@ if (-not $Pass -and $Interactive) {
 if (-not $User) { Die 'No account (-User / CAMPUS_USER / campus.conf.ps1 / prompt)' }
 if (-not $Pass) { Die 'No password (-Pass / CAMPUS_PASS / campus.conf.ps1 / prompt)' }
 
-# ---------------------------------------------------------------- 1. portal redirect
-if ($Redirect) {
-    $redir = $Redirect
-}
-else {
-    RunCurl -Extra @($Probe) -Label 'probe'
-    $pc = Status
-    if ($pc -eq 204) { Say 'Already online, nothing to do'; Bye 0 }
-    $redir = HdrVal 'Location'
-    # Only accept a URL that carries the client parameters; otherwise an unrelated
-    # URL from an error/XML page would be picked up (e.g. an XML namespace).
-    if (-not $redir) { $redir = ([regex]::Match((BodyText), "https?://[^'`"<> ]*wlanuserip=[^'`"<> ]*")).Value }
-    if (-not $redir) {
-        $b = BodyText
-        if ($b.Length -gt 160) { $b = $b.Substring(0, 160) }
-        Say ("probe HTTP status = {0}" -f $pc)
-        Say ("probe first bytes = [{0}]" -f $b)
-        Say ("curl exit = {0}" -f $script:CurExit)
-        Say ("curl stderr = " + $(if ($script:CurErr) { $script:CurErr } else { '(empty)' }))
-        Say ("this host's ip = " + (Get-LocalIp))
-        Die 'this machine does not look like it is on the campus network (use -Redirect to override)'
-    }
-}
-Say "Portal redirect: $redir"
-
-function Get-Q([string]$u, [string]$n) {
-    $m = [regex]::Match($u, "[?&]$([regex]::Escape($n))=([^&]*)")
-    if ($m.Success) { return $m.Groups[1].Value } else { return $null }
-}
-
-$scheme = ([regex]::Match($redir, '^(https?)://')).Groups[1].Value
-$phost  = ([regex]::Match($redir, '^https?://([^/]+)')).Groups[1].Value -replace ':\d+$', ''
-# Some ACs hand out the parameters URL-encoded (wlanssid=HSTC%5FWIFI,
-# wlanacname=AC1%5FMaster, wlanacip=172%2E16%2E100%2E11), others do not.
-function URL-Dec([string]$s) { if ($s) { return [uri]::UnescapeDataString($s) } return $s }
-$wip    = URL-Dec (Get-Q $redir 'wlanuserip')
-# The client MAC is called usermac on some ACs and wlanusermac on others.
-$umac   = (Get-Q $redir 'usermac') -replace '[:-]', ''
-if (-not $umac) { $umac = (Get-Q $redir 'wlanusermac') -replace '[:-]', '' }
-$acip   = URL-Dec (Get-Q $redir 'wlanacip')
-$acname = URL-Dec (Get-Q $redir 'wlanacname')
-if (-not $wip -or -not $umac) { Die "Redirect missing wlanuserip and usermac/wlanusermac: $redir" }
-Say "ip=$wip mac=$umac ac=$acip/$acname portal=${scheme}://${phost}"
-
-# The portal page itself declares the eportal ports (epHTTPPort / enHTTPSPort).
-# Read them instead of assuming 801/802, then fall back to the defaults.
-$pageHtml = ''
-RunCurl -Extra @($redir) -Label 'portal page'
-$pageHtml = BodyText
-if ($pageHtml) {
-    $mh = [regex]::Match($pageHtml, 'epHTTPPort\s*=\s*(\d+)')
-    $mt = [regex]::Match($pageHtml, 'enHTTPSPort\s*=\s*(\d+)')
-    if ($mh.Success) { $EpPort = [int]$mh.Groups[1].Value }
-    if ($mt.Success) { $EpHttpsPort = [int]$mt.Groups[1].Value }
-    Say "portal page declares: http port $EpPort, https port $EpHttpsPort"
-} else {
-    Say "could not read the portal page; using default ports $EpPort/$EpHttpsPort"
-}
-
-# ---------------------------------------------------------------- 2. cas/create
-# Which eportal base answers depends on the AC/VLAN, so try several and report
-# what each one said. Referer matches what the a79 page would send.
-$bases = @(
-    "http://${phost}:$EpPort/eportal/portal",
-    "https://${phost}:$EpHttpsPort/eportal/portal",
-    "http://${phost}/eportal/portal",
-    "http://rz.hstc.edu.cn:$EpPort/eportal/portal",
-    "https://rz.hstc.edu.cn:$EpHttpsPort/eportal/portal"
-)
-$authz = ''; $create = ''
-foreach ($base in $bases) {
-    Get-PageIndices $base $wip
-    RunCurl -Extra @('-G', "$base/cas/create",
-        '--data-urlencode', 'callback=cb',
-        '--data-urlencode', "program_index=$($script:PageProgram)",
-        '--data-urlencode', "page_index=$($script:PageIndex)",
-        '--data-urlencode', "v=$((Get-Random -Minimum 500 -Maximum 10500))",
-        '--data-urlencode', 'lang=zh-cn',
-        '--data-urlencode', 'login_method=1',
-        '--data-urlencode', "wlan_user_ip=$wip",
-        '--data-urlencode', "wlan_user_mac=$umac",
-        '--data-urlencode', "wlan_ac_ip=$acip",
-        '--data-urlencode', "wlan_ac_name=$acname",
-        '--data-urlencode', "mac_type=$MacType",
-        '--data-urlencode', 'jsVersion=4.1') -Label 'cas/create' -Referer $redir
-    $create = BodyText
-    $st     = Status
-    Say ("cas/create @ {0} -> HTTP {1}, {2} chars, indices={3}/{4}" -f $base, $st, $create.Length, $(if ($script:PageProgram) { $script:PageProgram } else { 'none' }), $(if ($script:PageIndex) { $script:PageIndex } else { 'none' }))
-    if ($script:CurErr) { Say ("  curl: " + $script:CurErr) }
-    if ($create) {
-        if ($create.Length -gt 220) { Say ("  body: " + $create.Substring(0, 220)) } else { Say ("  body: " + $create) }
-    }
-    $m = [regex]::Match($create, '"authorize_uri":"([^"]*)"')
-    if ($m.Success) { $authz = $m.Groups[1].Value -replace '\\/', '/'; break }
-}
-if (-not $authz) { Die 'cas/create failed on every endpoint' }
-Say "authorize_uri: $authz"
-
-# ---------------------------------------------------------------- 3. execution token
-# CAS often answers 302 first (dropping a session cookie) before serving the login
-# page, so follow a few hops manually and keep the cookie jar.
-$casUrl  = $authz
-$casPage = ''
-$ticketSeen = $false
-for ($hop = 0; $hop -lt 6; $hop++) {
-    RunCurl -Extra @('-c', $Jar, '-b', $Jar, $casUrl) -Label 'cas page' | Out-Null
-    $st      = Status
-    $casPage = BodyText
-    Say ("cas page: HTTP {0}, {1} bytes, curl exit={2}" -f $st, $casPage.Length, $script:CurExit)
-    if ($script:CurErr -match 'certificate|\(60\)') {
-        Say '  the certificate did not verify. On a campus network this is almost'
-        Say '  always the pre-auth HTTPS interception (the AC hijacks 443 to show'
-        Say '  its portal page). Do NOT switch off verification for this: the'
-        Say '  password travels over exactly this connection.'
-        Say '  Retry in a few seconds, or open the portal page once in a browser.'
-    }
-    if ($st -ge 300 -and $st -lt 400) {
-        $loc = HdrVal 'Location'
-        if ($loc -match 'ticket=ST-') { $ticketSeen = $true }
-        if (-not $loc) { break }
-        if ($loc -notmatch '^https?://') {
-            $origin = ([regex]::Match($casUrl, '^https?://[^/]+')).Value
-            if ($loc.StartsWith('/')) { $loc = $origin + $loc } else { $loc = $origin + '/' + $loc }
-        }
-        Say ("  -> following Location: {0}" -f $loc)
-        $casUrl = $loc
-        continue
-    }
-    break
-}
-[IO.File]::WriteAllText((Join-Path $WorkDir 'cas-login.html'), $casPage, [Text.Encoding]::UTF8)
-
-if (-not $casPage) {
-    Say ("curl exit    : {0}" -f $script:CurExit)
-    Say ("curl stderr  : " + $(if ($script:CurErr) { $script:CurErr } else { '(empty)' }))
-    Say ("curl version : " + $script:CurlVer)
-    Say ("ssl-no-revoke: " + $script:SslNoRevoke)
-    Say ("authorize_uri = [" + $authz + "]")
-    Die 'CAS page is empty - the CAS server was not reached'
-}
-
-# If CAS already trusted this client (IP-level SSO, or the authorization link that
-# cas/create just registered) it hands out a ticket immediately and there is no
-# login form at all. In that case go straight to the connectivity check.
-if ($ticketSeen) {
-    Say 'CAS issued a ticket without prompting for credentials'
-    Start-Sleep -Seconds 2
-    if (Test-Online) { Say 'Login OK, network is up'; Bye 0 }
-    Say 'Ticket was seen but the probe is still not 204; falling back to the login form'
-}
-
-$m = [regex]::Match($casPage, 'name="execution"\s+value="([^"]+)"')
-if (-not $m.Success) {
-    Say ("CAS response head: " + $casPage.Substring(0, [Math]::Min(300, $casPage.Length)))
-    Die "No execution token (see $WorkDir\cas-login.html)"
-}
-$exec = $m.Groups[1].Value
-Say ("execution: " + $exec.Substring(0, [Math]::Min(32, $exec.Length)) + '...')
-
-# ---------------------------------------------------------------- 4a. SMS login
-# The code is delivered to the phone, so this path is interactive by nature.
-# Flow: POST /cas/passwordlessTokenSend (username=<mobile>), then submit the fm2
-# form with _eventId=submitPasswordlessToken and the code in the "password" field.
-if ($Sms) {
-    $mob = $Mobile
-    if (-not $mob -and $Interactive) { $mob = (Read-Host 'Mobile number').Trim() }
-    if (-not $mob) { Die 'no mobile number given (-Sms 138xxxxxxxx)' }
-
-    if ($DryRun) {
-        Say "dry-run: reached the SMS branch, would send a code to $mob and stop"
-        Bye 0
-    }
-
-    Say "requesting an SMS code for $mob"
-    RunCurl -Extra @('-X', 'POST', "$CasBase/passwordlessTokenSend",
-        '-H', 'X-Requested-With: XMLHttpRequest',
-        '--data-urlencode', "username=$mob") -Label 'passwordlessTokenSend' -Referer $authz
-    $send = BodyText
-    Say "passwordlessTokenSend -> $send"
-    if ($script:CurErr) { Say ("  curl: " + $script:CurErr) }
-    if ($send -match '"error"') { Die "the portal refused to send a code: $send" }
-
-    $smsCode = Read-Host 'SMS code from your phone'
-    if (-not $smsCode) { Die 'no SMS code entered' }
-
-    RunCurl -Extra @('-L', '--max-redirs', '10',
-        '-H', ("Origin: " + ($CasBase -replace '/cas$', '')),
-        '--data-urlencode', "username=$mob",
-        '--data-urlencode', "password=$smsCode",
-        '--data-urlencode', 'captcha=',
-        '--data-urlencode', 'currentMenu=2',
-        '--data-urlencode', '_eventId=submitPasswordlessToken',
-        '--data-urlencode', "execution=$exec",
-        '--data-urlencode', 'geolocation=',
-        '--data-urlencode', 'failN=-1',
-        $authz) -Label 'sms login' -Referer $authz
-
-    $smsBody = BodyText
-    if ($script:CurErr) { Say ("  curl: " + $script:CurErr) }
-    $allHdr = Get-Content $Hdr -Raw -ErrorAction SilentlyContinue
-    if ($allHdr -match 'ticket=ST-') { Say 'CAS issued a ticket' }
-    else { Say 'no ticket seen (see last.hdr)' }
-    if ($smsBody -and $smsBody.Length -gt 300) { $smsBody = $smsBody.Substring(0, 300) }
-    if ($smsBody) { Say ("  body: " + $smsBody) }
-
-    Start-Sleep -Seconds 2
-    if (Test-Online) { Say 'login OK, network is up'; Bye 0 }
-    Say 'still offline'
-    Bye 2
-}
-
 # ---------------------------------------------------------------- 4. RSA encrypt
-RunCurl -Extra @("$CasBase/jwt/publicKey") -Label 'public key'
+RunCurl -Stage 'public-key' -Extra @("$CasBase/jwt/publicKey")
 $pem = BodyText
 if ($pem -notmatch 'BEGIN PUBLIC KEY') { Die 'Failed to fetch CAS public key' }
 
@@ -598,11 +657,10 @@ $rp.Modulus  = $modulus
 $rp.Exponent = $exponent
 $rsa.ImportParameters($rp)
 $encB64 = [Convert]::ToBase64String($rsa.Encrypt([Text.Encoding]::UTF8.GetBytes($Pass), $false))
-Say ("Password RSA-encrypted ({0} chars base64)" -f $encB64.Length)
+Show-Detail ("Password RSA-encrypted ({0} chars base64)" -f $encB64.Length)
 
 if ($DryRun) {
     Say 'dry-run done: whole chain parsed OK, password NOT submitted'
-    Say "Would submit: username=$User password=__RSA__<hidden> execution=$($exec.Substring(0,20))... _eventId=submit"
     Bye 0
 }
 
@@ -614,7 +672,7 @@ $sawTicket = $false
 
 for ($hop = 0; $hop -lt 10; $hop++) {
     if ($method -eq 'POST') {
-        RunCurl -Extra @('-c', $Jar, '-b', $Jar,
+        RunCurl -Stage 'password-submit' -Extra @('-c', $Jar, '-b', $Jar,
             '--data-urlencode', "username=$User",
             '--data-urlencode', "password=__RSA__$encB64",
             '--data-urlencode', "execution=$exec",
@@ -623,37 +681,31 @@ for ($hop = 0; $hop -lt 10; $hop++) {
             '--data-urlencode', 'mfaState=',
             '--data-urlencode', 'currentMenu=1',
             '--data-urlencode', 'failN=-1',
-            $uri) -Label 'cas post' -Referer $redir
+            $uri) -Referer $redir
     } else {
-        RunCurl -Extra @('-c', $Jar, '-b', $Jar, $uri) -Label 'redirect'
+        RunCurl -Stage 'redirect' -Extra @('-c', $Jar, '-b', $Jar, $uri)
     }
 
     $code = Status
-    if ($script:CurErr) { Say ("  curl: " + $script:CurErr) }
+    if ($method -eq 'POST') { Show-Info "Sign-in response: HTTP $code" }
     if ($code -ge 300 -and $code -lt 400) {
         $loc = HdrVal 'Location'
         if ($loc -match 'ticket=ST-') { $sawTicket = $true }
-        Say ("  [{0}] -> {1}" -f $code, $loc)
+        Show-Detail "Following redirect (HTTP $code)"
         $uri = $loc; $method = 'GET'; continue
     }
     $final = @{ Code = $code; Body = (BodyText) }
     break
 }
 
-if ($sawTicket) { Say 'CAS issued a ticket' }
-else            { Say 'No ticket seen; CAS may have rejected this login' }
+if ($sawTicket) { Show-Info 'CAS issued a ticket' }
+else            { Show-Info 'No ticket seen; CAS may have rejected this login' }
 
 if ($final) {
-    Say ("final HTTP status = {0}" -f $final.Code)
+    Show-Detail ("final HTTP status = {0}" -f $final.Code)
     if ($final.Body) {
         [IO.File]::WriteAllText((Join-Path $WorkDir 'post.html'), $final.Body, [Text.Encoding]::UTF8)
-        $err = [regex]::Match($final.Body, 'id="loginError1"[^>]*>\s*([^<]{2,80})')
-        if ($err.Success) { Say ("CAS says: " + $err.Groups[1].Value.Trim()) }
     }
 }
 
-# ---------------------------------------------------------------- 6. verify
-Start-Sleep -Seconds 2
-if (Test-Online) { Say 'Login OK, network is up'; Bye 0 }
-Say "Still offline. Dump dir: $WorkDir"
-Bye 2
+Complete-Login 'your account and network'
